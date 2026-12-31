@@ -32,6 +32,12 @@ from rag_qa.core.query_classifier import QueryClassifier    # 导入查询分类
 from rag_qa.core.strategy_selector import StrategySelector  # 导入策略选择器-->专业咨询的情况下,用哪种检索策略
 from rag_qa.core.vector_store import VectorStore            # 导入向量数据库对象-->存储和检索文档向量
 
+# 优化1 新增导包
+from transformers import BertTokenizer,BertModel
+local_model_path=r"D:\xuexi\111llmpy\07_EduRag\integrated_qa_sysytem\rag_qa\models\bert-base-chinese"
+tokenizer=BertTokenizer.from_pretrained(local_model_path)
+model=BertModel.from_pretrained(local_model_path)
+from openai import OpenAI               #使用接口
 # 加载项目配置
 conf =Config()
 
@@ -180,69 +186,94 @@ class RAGSystem:
         logger.info(f"最终选取 {len(final_context_docs)} 个文档作为上下文")
         return final_context_docs
 
+
+    # 优化2
     # todo 3.6定义方法->生成答案
-    def generate_answer(self,query,source_filter=None):
+    def generate_answer(self,query,source_filter=None,history=None):
         '''
-        RAG系统对外核心接口 -->接收用户查询,自动完成'查询分类'-->策略选择->文档检索->答案生成
+        根据查询类型直接使用LLM或者执行RAG流程,支持流式输出
         :param query:   用户录入的原始查询文本(str形似)
         :param source_filter:   检索来源过滤条件,仅对'专业咨询'生效
-        :return:    模型生成最终的答案文本,字符串形式
+        :param history:         会话历史(列表,可选),包含字典{'question':问题,'answer':'答案'}
+        :return:
         '''
-        # 1.记录查询开始时间,用于计算查询耗时
-        start_time=time.time()
-        logger.info(f"开始处理查询:{query},学科过滤:{source_filter}")
+        # 记录查询开始时间,用于计算查询耗时
+        start_time = time.time()
+        logger.info(f"开始处理查询: '{query}', 学科过滤: {source_filter}")
 
-        # 2.调用查询分类器,做意图识别('专业咨询'或'通用知识')
-        query_category=self.query_classifier.predict_category(query)
+        # 1.验证并处理对话历史,确保格式正确
+        if history is not None and not isinstance(history, list):
+            logger.warning(f"无效的历史格式: {type(history)}，忽略历史")
+            history = []
+        elif history:
+            history = history[-5:]  # 限制最多5轮
+            for h in history:
+                if not (isinstance(h, dict) and "question" in h and "answer" in h):
+                    logger.warning(f"无效的历史条目: {h}，忽略历史")
+                    history = []
+                    break
 
-        # 3.如果查询属于'通用知识'-->直接调用llm生成答案,无需检索文档
-        if query_category=='通用知识':
-            logger.info("查询为通用知识，直接调用 LLM")
-            # 3.1构造llm提示:通用知识无需上下文,仅传入问题和客服电话
-            prompt_input=self.rag_prompt.format(
-                context="",     #通用知识无上下文
-                question=query, #用户录入要查询的问题
-                phone=conf.CUSTOMER_SERVICE_PHONE#配置中的客服电话
+        # 2.构造历史上下文,格式化历史记录为字符串
+        history_context = ""
+        if history:
+            history_context = "\n".join(
+                [f"Q: {h['question']}\nA: {h['answer']}" for h in history]
             )
+            logger.info(f"使用对话历史: {history_context[:100]}...")
+
+        #   3.判断查询类型 -->通过分类器区分'专业咨询'和'通用知识 '
+        query_category = self.query_classifier.predict_category(query)
+        logger.info(f"查询分类结果：{query_category} (查询: '{query}')")
+
+        #  4. 如果查询属于“通用知识”类别，则直接使用 LLM 回答,查询为'专业咨询'则进行RAG查询
+        if query_category == "通用知识":
+            logger.info("查询为通用知识，直接调用 LLM")
+            prompt_input = self.rag_prompt.format(
+                context="", history=history_context, question=query, phone=conf.CUSTOMER_SERVICE_PHONE
+            )  # 不使用上下文
             try:
-                # 3.2调用llm生成答案
                 answer = self.llm(prompt_input)
-                pass
             except Exception as e:
-                # 3.3处理异常
                 logger.error(f"直接调用 LLM 失败: {e}")
                 answer = f"抱歉，处理您的通用知识问题时出错。请联系人工客服：{conf.CUSTOMER_SERVICE_PHONE}"
             processing_time = time.time() - start_time
             logger.info(
                 f"通用知识查询处理完成 (耗时: {processing_time:.2f}s, 查询: '{query}')"
             )
-            # 3.5返回最终答案
             return answer
-        # 4.如果检索是'专业咨询'，执行 RAG 流程-->选择检索策略-->文档检索-->答案生成
-        logger.info("查询为专业咨询，执行 RAG 流程")
-        # 4.1策略选择-->选择最合适的检索策略
-        strategy = self.strategy_selector.select_strategy(query)
-        # 4.2检索相关文档
-        context_docs=self.retrieve_and_merge(query, source_filter=source_filter, strategy=strategy)
 
-        # 4.3构建上下文文本:将文档列表的page_content属性拼接为字符串(用换行分割)
+        #   否则，进行 RAG 检索并生成答案
+        logger.info("查询为专业咨询，执行 RAG 流程")
+        #  5.选择检索策略
+        strategy = self.strategy_selector.select_strategy(query)
+
+        #6.检索相关文档
+        context_docs = self.retrieve_and_merge(
+            query, source_filter=source_filter, strategy=strategy
+        )  # 传递 strategy
+
+        #  7. 准备上下文
         if context_docs:
-            # 走这里,说明检索到了文档,拼接即可
-            context='\n\n'.join([doc.page_content for doc in context_docs])
+            context = "\n\n".join([doc.page_content for doc in context_docs])  # 使用换行符分隔文档
             logger.info(f"构建上下文完成，包含 {len(context_docs)} 个文档块")
+            # logger.debug(f"上下文内容:\n{context[:500]}...") # Debug 日志可以打印部分上下文
         else:
             context = ""
             logger.info("未检索到相关文档，上下文为空")
-        #   4.4构造 Prompt，调用大语言模型生成答案
+
+        #   构造 Prompt，调用大语言模型生成答案
+
+        # 构造提示
+        # TODO generate阶段，放到了提示词里面，让大模型进行整合
         prompt_input = self.rag_prompt.format(
             context=context,
+            history=history_context,
             question=query,
             phone=conf.CUSTOMER_SERVICE_PHONE
         )
         # logger.debug(f"最终生成的 Prompt:\n{prompt_input}") # Debug 日志
 
         try:
-            #4.5调用大模型生成答案
             answer = self.llm(prompt_input)
         except Exception as e:
             logger.error(f"调用 LLM 生成最终答案失败: {e}")
@@ -252,7 +283,6 @@ class RAGSystem:
         processing_time = time.time() - start_time
         logger.info(f"查询处理完成 (耗时: {processing_time:.2f}s, 查询: '{query}')")
         return answer
-
 # todo 4.测试代码
 if __name__=="__main__":
     # 1.实例化向量数据库
