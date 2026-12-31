@@ -111,7 +111,7 @@ class IntegratedQASystem:
             for chunk in completion:
                 if chunk.choices and chunk.choices[0].delta.content:
                     #获取当前的chunk的文本内容
-                    content=completion.choices[0].delta.content
+                    content=chunk.choices[0].delta.content
                     yield content
         except Exception as e:
             # 记录 API 调用失败的错误日志
