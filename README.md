@@ -1,29 +1,83 @@
-# EduRAG · 中文教育问答系统
+# EduRAG
 
-EduRAG 让学生用自然语言查询课程大纲、教学安排和学习资料。系统可以从已有问答库中匹配标准答案，也可以从课程文档中检索相关段落，再由大语言模型组织回答。
+**面向中文课程资料的检索增强问答系统**
 
-例如，学生问「这门课的实训项目什么时候交，要提交哪些材料？」时，截止日期和提交要求可能分散在两份文档里。EduRAG 支持将复合问题拆成多个子问题，分别检索课程资料，再合并上下文生成回答。
+学生问“什么是向量检索？”，可以直接解释概念。换成“这门课的向量检索作业什么时候交？”，答案就取决于具体的教学安排。EduRAG 用 BERT 区分这两类问题，并为有标准答案的高频咨询提供独立的问答库。多轮入口按会话保留最近 5 轮问答，并在生成答案时逐段显示文本。
 
-[运行文档问答](#运行文档问答) · [接入标准问答库](#接入标准问答库) · [会话历史与字段迁移](#mysql-会话历史与字段迁移) · [项目结构](#项目结构) · [常见问题](#常见问题)
+[系统架构](#系统架构) · [多轮问答](#多轮问答与流式输出) · [快速开始](#快速开始) · [标准问答库](#接入标准问答库) · [会话历史](#mysql-会话历史与字段迁移) · [常见问题](#常见问题)
 
-## 工作原理
+## 系统架构
+
+下图展示 `new_main.py` 如何处理一轮提问。命中标准答案时，系统一次返回全文。需要调用 RAG 时，用户可以边生成边阅读，系统在输出结束后保存完整回答。
 
 ```mermaid
 flowchart TD
-    A[文档问答入口] --> C{BERT 查询分类}
-    B[综合问答入口] --> D{BM25 匹配标准问题}
-    D -->|命中| E[返回 MySQL 中的标准答案]
-    D -->|需要补充检索| C
-    C -->|通用知识| F[大语言模型直接回答]
-    C -->|专业咨询| G[选择检索策略]
-    G --> H[Milvus 稠密与稀疏混合检索]
-    H --> I[BGE 重排序与父文档去重]
-    I --> J[结合课程资料生成回答]
+    Start(["启动会话 · 生成 session_id"])
+    Ask["输入问题 query 和可选学科 source_filter"]
+    Start --> Ask
+
+    subgraph Memory["① 历史会话"]
+        direction TB
+        Session{"当前会话有历史记录？"}
+        Load["从 MySQL 读取最近 5 轮<br/>按时间从早到晚排列"]
+        Empty["使用空历史"]
+        Session -->|有| Load
+        Session -->|无| Empty
+    end
+    Ask --> Session
+    Load --> Search
+    Empty --> Search
+    Search["查询 Redis 缓存与 BM25<br/>匹配阈值 0.85"]
+    Search --> Hit{"命中标准答案？"}
+    Hit -->|是| SaveFAQ["保存本轮问答至 MySQL"]
+    SaveFAQ --> Full["一次返回标准答案"]
+    Hit -->|否| Need{"需要 RAG？"}
+
+    subgraph Stream["② 流式输出"]
+        direction TB
+        Generate["调用 RAG 生成回答<br/>传入问题、学科和历史"]
+        Chunk["逐段显示文本<br/>同步拼接完整回答"]
+        Generate --> Chunk
+    end
+
+    Need -->|是| Generate
+    Need -->|否| Miss["一次返回「未找到答案」"]
+    Chunk -->|输出结束| SaveRAG["保存完整问答至 MySQL"]
+    Full --> History
+    SaveRAG --> History
+    Miss --> History
+    History(["显示最近 5 轮对话，等待下一次提问"])
+
+    classDef action fill:#F0EFFF,stroke:#A29BD4,stroke-width:1.4px,color:#29254F
+    classDef decision fill:#E6E2FF,stroke:#877DCA,stroke-width:1.6px,color:#29254F
+    classDef endpoint fill:#35305F,stroke:#35305F,color:#FFFFFF
+    classDef storage fill:#ECF9F0,stroke:#359752,stroke-width:1.6px,color:#155D30
+    class Start,History endpoint
+    class Session,Hit,Need decision
+    class Ask,Load,Empty,Search,Full,Generate,Chunk,Miss action
+    class SaveFAQ,SaveRAG storage
+    style Memory fill:#FCFFFC,stroke:#359752,stroke-width:2px,color:#B42332
+    style Stream fill:#FCFFFC,stroke:#359752,stroke-width:2px,color:#B42332
+    linkStyle default stroke:#697187,stroke-width:1.5px
 ```
 
-**文档切分**保留两个粒度的文本。系统用较短的子块匹配问题，再取回对应的父块，让大模型能看到命中段落前后的限定条件和说明。
+| 想做什么 | 启动命令 | 需要的服务 |
+| --- | --- | --- |
+| 用自己的课程资料问答 | `python rag_qa/main.py` | Milvus、大模型接口、本地模型 |
+| 只查已有标准答案 | `python mysql_qa/main.py` | MySQL、Redis |
+| 连续追问并查看流式回答 | `python new_main.py` | 以上两组服务及支持会话历史的 RAG 模块 |
+| 优先使用标准答案，未命中时转入文档问答 | `python old_main.py` | MySQL、Redis、Milvus、大模型接口、本地模型 |
 
-**检索策略**由问题决定。下表展示各策略适合处理的问题，实际选择取决于模型输出。
+### 为什么用小段检索、用完整段落回答？
+
+学生问“实训项目什么时候交，需要交什么？”。检索命中的一句话可能只有截止时间，而材料清单写在下一句。取回两句所在的完整段落，模型就能同时看到时间和提交要求。
+
+入库时，系统为每个子块保存对应的父块文本。查询时，Milvus 合并稠密与稀疏两路候选，系统再按父块内容去重。若有多个候选父块，BGE 重排序模型会逐一比较问题与父块的相关性，选出的段落随问题一起送入大模型。
+
+可用下文的[示例讲义](#示例讲义)检验自己的部署。
+
+<details>
+<summary><strong>四种检索策略如何处理不同问题？</strong></summary>
 
 | 策略 | 示例问题 | 检索方式 |
 | --- | --- | --- |
@@ -32,9 +86,31 @@ flowchart TD
 | 回溯问题检索 | 没学过微积分，能直接上这门课吗？ | 先查找课程的先修要求，再回答具体问题 |
 | 假设问题检索（HyDE） | 结课作品一般怎么评分？ | 生成假设性回答作为检索线索，再查找实际评分规则 |
 
-## 运行文档问答
+</details>
 
-以下命令以 Windows Anaconda Prompt 为例。首次运行需要准备 **Milvus 服务、可用的大模型接口、三个公开模型和一个二分类器**。文档问答入口可独立使用，无需先搭建 MySQL 和 Redis。
+## 多轮问答与流式输出
+
+在同一次运行中，用户可以围绕一门课程连续提问。例如，第一轮问“人工智能基础课的期末项目是什么？”，第二轮接着问“那它什么时候交？”。
+
+- **会话范围**：每次启动命令行程序都会生成新的 `session_id`。同一进程中的追问共用该 ID，重启后默认开始新会话。
+- **记录保留**：每次写入成功后，MySQL 的 `conversations` 表只保留该会话最近 5 轮问答，更早的记录会被删除。可调用 `clear_session_history(session_id)` 清空指定会话。
+- **输出方式**：`query()` 逐次返回 `(文本片段, 是否完成)`。命中标准答案时一次返回全文。生成式回答会逐段显示，流结束后再写入完整回答。如果中途退出，本轮可能不会保存。
+
+### 启动多轮入口
+
+完成下方的[文档问答配置](#快速开始)和[标准问答库配置](#接入标准问答库)后，在项目根目录启动：
+
+```bat
+python new_main.py
+```
+
+**版本要求**：`new_main.py` 通过 `from rag_qa import RAGSystem` 加载问答模块。该模块的 `generate_answer()` 需要接收 `history` 和 `source_filter`，将历史用于构建提示词，并能逐段返回文本。若出现 `unexpected keyword argument 'history'`，请检查 `rag_qa/__init__.py` 实际导出的实现。仅支持单轮调用的版本可使用 `old_main.py`。
+
+## 快速开始
+
+下面以文档问答为例。仓库提供源码和配置模板，模型权重、标注样本和课程文档由使用者准备。已有兼容的查询分类器时，可跳过训练。只查标准问答库的用户可完成第 1 步并复制配置模板，然后直接[接入标准问答库](#接入标准问答库)。
+
+在 Windows Anaconda Prompt 中执行以下命令。
 
 ### 1. 安装依赖
 
@@ -100,7 +176,7 @@ python -c "from huggingface_hub import snapshot_download; snapshot_download('BAA
 {"query":"机器学习课程的期末项目需要提交哪些文件？","label":"专业咨询"}
 ```
 
-首次训练时，保留分类器输出目录为未创建状态。程序会尝试从已有目录加载模型，空目录会导致加载失败。训练脚本使用相对路径，请按顺序执行：
+首次训练时，请勿提前创建空的 `bert-query-classifier/` 目录。程序会尝试从已有目录加载模型，空目录会导致加载失败。训练脚本使用相对路径，请按顺序执行：
 
 ```bat
 cd rag_qa\core
@@ -111,7 +187,7 @@ cd ..\..
 
 第一条 Python 命令训练、保存并评估分类器，第二条运行示例预测。训练完成后，检查 `rag_qa/models/bert-query-classifier/` 中是否生成了配置和权重文件。
 
-### 5. 导入第一份课程资料
+### 示例讲义
 
 资料按学科存放，目录名称采用 `<学科标识>_data`。例如，学科标识 `ai` 对应 `rag_qa/data/ai_data/`。
 
@@ -123,7 +199,7 @@ cd ..\..
 每组需提交项目源码、实验报告和三分钟演示视频。
 ```
 
-将资料导入 Milvus：
+在项目根目录运行导入命令。
 
 ```bat
 python rag_qa/main.py --data-processing --data-dir rag_qa/data
@@ -131,7 +207,7 @@ python rag_qa/main.py --data-processing --data-dir rag_qa/data
 
 日志中应出现目标学科目录及添加的文档块数量。未创建的其他学科目录会被跳过。
 
-### 6. 开始提问
+### 开始提问
 
 ```bat
 python rag_qa/main.py
@@ -164,9 +240,14 @@ python -c "from mysql_qa import MYSQLClient; db=MYSQLClient(); db.create_table()
 | --- | --- |
 | `python mysql_qa/main.py` | 单独查询标准问答库 |
 | `python rag_qa/main.py` | 使用 BERT 分类与文档检索问答 |
+| `python new_main.py` | 多轮对话与流式输出 |
 | `python old_main.py` | 先匹配标准问答，再按需使用 RAG |
 
 ## MySQL 会话历史与字段迁移
+
+<details>
+<summary><strong>使用 conversations 表时，查看建表、字符集和迁移 SQL</strong></summary>
+
 
 使用 `new_main.py` 中的会话历史功能时，系统通过 `init_conversation_table()` 创建 `conversations` 表，按会话保存问题、回答和时间戳。标准问答库使用的是另一张表 `jpkb`。只运行 `rag_qa/main.py` 或仅使用标准问答库时，可以跳过本节。
 
@@ -212,6 +293,8 @@ SHOW FULL COLUMNS FROM conversations LIKE 'answer';
 SELECT @@character_set_client, @@character_set_connection;
 ```
 
+</details>
+
 ## 项目结构
 
 ```text
@@ -228,13 +311,13 @@ EduRAG/
 │   ├── edu_text_spliter/       中文文本切分
 │   ├── rag_assessment/         RAGAS 评估脚本
 │   └── main.py                 文档导入与交互问答入口
-├── new_main.py                 会话历史管理（查询入口尚未实现）
+├── new_main.py                 多轮问答、历史记录与流式输出
 ├── old_main.py                 综合问答入口
 ├── config.example.ini          配置模板
 └── requirements.txt            Python 依赖
 ```
 
-模型、训练样本、课程资料和评估数据由使用者在本地准备。
+评估脚本位于 `rag_qa/rag_assessment/`，运行时需另行准备评估数据及相应的模型服务。
 
 ## 常见问题
 
