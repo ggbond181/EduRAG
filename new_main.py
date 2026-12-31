@@ -231,7 +231,131 @@ class IntegratedQASystem:
             return False
 
     # todo 2.8(优化8)处理查询的核心方法-->用户问的问题从这开始
-    def query(self,quety,source_filter,session_id=None):
-        pass
+    def query(self,query,source_filter,session_id=None):
+        '''
+        查询集成系统，支持对话历史和流式输出
+        :param query:
+        :param source_filter:
+        :param session_id:
+        :return:
+        '''
+        # 1.记录查询开始时间
+        start_time = time.time()
+        # 2.记录查询信息到日志
+        self.logger.info(f"处理查询: '{query}' (会话ID: {session_id})")
+        # 3.获取对话历史，若无 session_id 则返回空列表 ,若有则查询最近的5轮历史
+        history = self.get_session_history(session_id) if session_id else []
+        # 4.执行 BM25 搜索，获取答案和是否需要 RAG 的标志
+        answer, need_rag = self.bm25_search.search(query, threshold=0.85)
+        if answer:
+            # 情况一,找到可靠答案，记录答案到日志
+            self.logger.info(f"MySQL答案: {answer}")
+            if session_id:
+                # 更新对话历史
+                self.update_session_history(session_id, query, answer)
+            # 计算处理时间
+            processing_time = time.time() - start_time
+            # 记录处理时间到日志
+            self.logger.info(f"查询处理耗时 {processing_time:.2f}秒")
+            # 一次性返回答案，标记为完整
+            yield answer, True
+        elif need_rag:
+            # 情况二,无可靠答案，记录回退信息到日志
+            self.logger.info("无可靠MySQL答案，回退到RAG")
+            # 初始化收集完整答案的字符串
+            collected_answer = ""
+            # 从 RAG 系统获取流式输出
+            for token in self.rag_system.generate_answer(query, source_filter=source_filter, history=history):
+                # 累积答案
+                collected_answer += token
+                # 逐 token 返回，标记为部分答案
+                yield token, False
+            if session_id:
+                # 更新对话历史，存储完整答案
+                self.update_session_history(session_id, query, collected_answer)
+            # 计算处理时间
+            processing_time = time.time() - start_time
+            # 记录处理时间到日志
+            self.logger.info(f"查询处理耗时 {processing_time:.2f}秒")
+            # 返回空字符串，标记流结束
+            yield "", True
+        else:
+            # 情况三,未找到答案，记录信息到日志
+            self.logger.info("未找到答案")
+            # 计算处理时间
+            processing_time = time.time() - start_time
+            # 记录处理时间到日志
+            self.logger.info(f"查询处理耗时 {processing_time:.2f}秒")
+            # 一次性返回默认答案，标记为完整
+            yield "未找到答案", True
+
+# todo 3.定义main函数:提供命令行交互界面
+def main():
+
+    # 1.定义主函数，提供命令行交互界面
+    qa_system = IntegratedQASystem()  # 初始化问答系统
+    # 2.生成唯一会话 ID
+    session_id = str(uuid.uuid4())
+    # 3.打印欢迎信息
+    print("\n欢迎使用集成问答系统！")
+    # 4.打印会话 ID
+    print(f"会话ID: {session_id}")
+    # 5.打印支持的学科类别
+    print(f"支持的学科类别：{qa_system.config.VALID_SOURCES}")
+    # 6.提示用户输入查询或退出
+    print("输入查询进行问答，输入 'exit' 退出。")
+    try:
+        while True:
+            # 7获取用户输入的查询
+            query = input("\n输入查询: ").strip()
+            if query.lower() == "exit":
+                # 如果用户输入 exit，记录退出日志
+                logger.info("退出系统")
+                # 打印退出信息
+                print("再见！")
+                # 退出循环
+                break
+            # 8.获取用户输入的学科过滤
+            source_filter = input(
+                f"请输入学科类别 ({'/'.join(qa_system.config.VALID_SOURCES)}) (直接回车默认不过滤): ").strip()
+            if source_filter and source_filter not in qa_system.config.VALID_SOURCES:
+                # 9.如果学科过滤无效，记录警告日志
+                logger.warning(f"无效的学科类别 '{source_filter}'，将不过滤")
+                # 设置为空，忽略过滤
+                source_filter = None
+            # 10.打印答案提示
+            print("\n答案: ", end="", flush=True)
+            # 初始化累积答案的字符串
+            answer = ""
+            # 迭代 query 方法的生成器
+            for token, is_complete in qa_system.query(query, source_filter=source_filter, session_id=session_id):
+                if token:
+                    # 仅当 token 非空时打印
+                    print(token, end="", flush=True)
+                    # 累积答案
+                    answer += token
+                if is_complete:
+                    # 如果是完整答案或流结束，换行并退出循环
+                    print()
+                    break
+            # 打印对话历史
+            history = qa_system.get_session_history(session_id)
+            print("\n最近对话历史:")
+            for idx, entry in enumerate(history, 1):
+                # 按顺序打印历史记录
+                print(f"{idx}. 问: {entry['question']}\n   答: {entry['answer']}")
+    except Exception as e:
+        # 记录系统错误日志
+        logger.error(f"系统错误: {e}")
+        # 打印错误信息
+        print(f"发生错误: {e}")
+    finally:
+        # 关闭 MySQL 连接
+        qa_system.mysql_client.close()
+
+
+# todo 4程序的主入口
+if __name__=='__main__':
+    main()
 
 
